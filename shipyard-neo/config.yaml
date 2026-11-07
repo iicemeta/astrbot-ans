@@ -1,0 +1,177 @@
+# Bay 运行配置（container_network 模式）
+#
+# 来源：shipyard-neo v0.4.2 官方 deploy/docker/config.yaml，按本项目调整了三处：
+#   1) driver.docker.network → ans-network（与 AstrBot 容器同一张网）
+#   2) image_pull_policy → if_not_present（升级改为显式 pull，避免每次建箱都拉镜像）
+#   3) warm_pool 默认关闭（预热池会常驻空闲容器吃内存，需要秒开再打开）
+#
+# 改完需要 docker compose restart bay 生效（本文件是只读挂载，不重启不会重新加载）。
+
+server:
+  host: "0.0.0.0"
+  port: 8114
+
+database:
+  # 单实例用 SQLite 足够：bay.db 里存 sandbox / session / cargo / 执行历史 / 技能记录
+  url: "sqlite+aiosqlite:///./data/bay.db"
+  echo: false
+
+driver:
+  type: docker
+
+  # always         = 每次建沙箱都拉一次镜像（官方生产建议，但依赖 GHCR 可达）
+  # if_not_present = 本地有就用，升级靠 `docker compose pull`
+  image_pull_policy: if_not_present
+
+  docker:
+    socket: "unix:///var/run/docker.sock"
+
+    # Bay 在容器里，Ship/Gull 也在容器里，用容器网络直连，不做宿主机端口映射
+    connect_mode: container_network
+
+    # 必须是 compose 里那张网络名，Ship 容器会被挂进来
+    network: "ans-network"
+
+    # 沙箱不需要从宿主机访问，关掉端口映射，减少暴露面
+    publish_ports: false
+    host_port: null
+
+cargo:
+  # Bay 容器内的 cargo 根目录
+  root_path: "/var/lib/bay/cargos"
+
+  # 宿主机上 cargo 目录的绝对路径 —— Bay 要拿这个路径去 bind 给 Ship 容器。
+  # null = 由 Bay 读 /proc/self/mountinfo 自动探测（标准 Linux 宿主机上可靠，
+  # 所以本文件在所有机器上都能保持 null）。
+  # 只有探测结果不对时才需要手填（rootless Docker / DinD / 路径经过额外映射），
+  # 症状是沙箱里 /workspace 为空且不报错。填【目标宿主机】上的绝对路径，
+  # 具体值随部署位置而变，可用下面的命令查出来再粘进去：
+  #   docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/bay/cargos"}}{{.Source}}{{end}}{{end}}' bay
+  host_root_path: null
+
+  # 单个 cargo 的体积上限；超出后写入会失败
+  default_size_limit_mb: 1024
+  # 沙箱内挂载点，固定 /workspace，不要改（AstrBot 的文件工具默认相对此路径）
+  mount_path: "/workspace"
+
+security:
+  # 留空 = 首启自动生成 sk-bay-... 并写入 {BAY_DATA_DIR}/credentials.json，
+  #        AstrBot 容器挂载 bay-data 后自动发现，后台不用填 token。
+  # 填值 = 用你指定的 key，但此时【不会】再写 credentials.json，
+  #        必须在 AstrBot 后台手工粘贴 Access Token。
+  api_key: ""
+  allow_anonymous: false
+
+# ── 共用浏览器服务 ────────────────────────────────────────
+# 需要先 `docker compose --profile browser up -d` 把 gull-service 起来，
+# 否则使用 browser 能力的 profile 建箱会失败（python-default 不受影响）。
+browser_service:
+  enabled: true
+  endpoint: "http://gull-service:8115"
+
+# 容器内代理注入，默认关闭。国内拉 pip 包慢时可以在 profile 里配代理。
+proxy:
+  enabled: false
+  # http_proxy: "http://10.0.0.2:7890"
+  # https_proxy: "http://10.0.0.2:7890"
+
+# ── 预热池 ────────────────────────────────────────────────
+# 打开后 Bay 会常驻若干空闲沙箱，首次调用近乎秒开；代价是每个 profile 常驻
+# 一个容器（python-default 约 1G 内存上限）。个人机器建议先关。
+warm_pool:
+  enabled: false
+  warmup_queue_workers: 2
+  warmup_queue_max_size: 256
+  warmup_queue_drop_policy: "drop_newest"
+  warmup_queue_drop_alert_threshold: 50
+  interval_seconds: 30
+  run_on_startup: false
+
+profiles:
+  # 说明：每个 profile 的 env 会被注入到对应沙箱容器（Bay 侧实现：
+  # docker.py 把 profile.env 原样拼成容器 Env），没有全局共享 env，
+  # 所以时区、pip 源这类变量要在每个 profile 里各写一份。
+  # ── 标准 Python 沙箱（AstrBot 默认就用这个）────────────────
+  - id: python-default
+    description: "Standard Python sandbox with filesystem and shell access"
+    image: "ghcr.io/astrbotdevs/shipyard-neo-ship:latest"
+    runtime_type: ship
+    runtime_port: 8123
+    resources:
+      cpus: 1.0
+      memory: "1g"
+    capabilities:
+      - filesystem # 含 upload / download
+      - shell
+      - python
+    # 空闲 30 分钟回收 session（算力回收，不动 /workspace 里的数据）
+    idle_timeout: 1800
+    warm_pool_size: 0
+    env:
+      TZ: "Asia/Shanghai"
+      # pip 源（沙箱容器内的环境变量，pip install 直接用；env 优先级高于 pip.conf）
+      PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+      # 若换成 http:// 的镜像源，才需要放行 insecure host：
+      # PIP_TRUSTED_HOST: "pypi.tuna.tsinghua.edu.cn"
+
+  # ── 数据科学沙箱（算力更足）────────────────────────────
+  - id: python-data
+    description: "Data science sandbox with extra CPU and memory"
+    image: "ghcr.io/astrbotdevs/shipyard-neo-ship:latest"
+    runtime_type: ship
+    runtime_port: 8123
+    resources:
+      cpus: 2.0
+      memory: "4g"
+    capabilities:
+      - filesystem
+      - shell
+      - python
+    idle_timeout: 1800
+    warm_pool_size: 0
+    env:
+      TZ: "Asia/Shanghai"
+      PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+  # ── Python + 浏览器（走 gull-service 共用 Chromium）────────
+  - id: browser-python
+    description: "Browser automation with Python backend (shared Chromium)"
+    browser: shared
+    containers:
+      - name: ship
+        image: "ghcr.io/astrbotdevs/shipyard-neo-ship:latest"
+        runtime_type: ship
+        runtime_port: 8123
+        resources:
+          cpus: 1.0
+          memory: "1g"
+        capabilities:
+          - python
+          - shell
+          - filesystem
+          - browser
+        env:
+          TZ: "Asia/Shanghai"
+          PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+    idle_timeout: 1800
+    warm_pool_size: 0
+
+gc:
+  enabled: true
+  run_on_startup: true
+  interval_seconds: 300 # 5 分钟扫一次
+  # 多实例部署时必须各不相同，否则会互删对方的容器
+  instance_id: "bay-ans"
+
+  # 空闲 session：只销毁 session，保留 cargo
+  idle_session:
+    enabled: true
+  # TTL 过期：软删 sandbox 并 cascade 删掉托管 cargo（会丢 /workspace）
+  expired_sandbox:
+    enabled: true
+  # 没有任何 sandbox 引用的 cargo 目录
+  orphan_cargo:
+    enabled: true
+  # 泄漏的 Ship/Gull 容器
+  orphan_container:
+    enabled: true

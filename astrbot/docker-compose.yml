@@ -1,0 +1,56 @@
+# AstrBot 独立编排
+#
+# 职责：机器人主体 + WebUI。沙箱不在这里跑，它只是 Bay 的一个客户端。
+#
+# 可移植性：路径全部相对【本文件所在目录】，不写绝对路径、不写用户名、不依赖宿主
+# 操作系统；时区与端口可用环境变量覆盖。唯一的结构要求是 shipyard-neo/ 必须与
+# astrbot/ 同级（下面要挂它的 bay-data 读凭证）。
+#
+# 前置：docker network create ans-network
+# 启动：cd docker-composes/astrbot && docker compose up -d
+# 升级：docker compose pull && docker compose up -d
+#
+# 与 shipyard-neo 的关系：
+#   - 通过 ans-network 用 http://bay:8114 访问 Bay（主机名直连，不走宿主机端口）
+#   - 只读挂载 ../shipyard-neo/bay-data，从 credentials.json 自动读 API Key
+
+name: astrbot
+
+services:
+  astrbot:
+    image: soulter/astrbot:latest
+    container_name: astrbot
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 端口冲突时用 ASTRBOT_PORT 换宿主机端口。
+      # 只想让宿主机本地的反代访问的话，把这一行改成 "127.0.0.1:6185:6185"。
+      - "${ASTRBOT_PORT:-6185}:6185" # WebUI
+      # 6199 是 OneBot v11 的 WebSocket 端口。NapCat 之后会进同一张 ans-network，
+      # 走 astrbot:6199 即可，不需要暴露到宿主机；确实要外部客户端连再放开。
+      # - "6199:6199"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 告诉 AstrBot 去哪里找 Bay 的 credentials.json（用于自动发现 API Key）
+      BAY_DATA_DIR: /bay-data
+    volumes:
+      - ./data:/AstrBot/data
+      # 想复用仓库根目录那份已有数据（含 skills、配置）时，把上面一行换成：
+      # - ../../data:/AstrBot/data
+      #
+      # Bay 的凭证目录，只读挂载即可。shipyard-neo 未启动过时这个目录可能是空的，
+      # AstrBot 会在首次建沙箱时再读，所以启动顺序不敏感。
+      - ../shipyard-neo/bay-data:/bay-data:ro
+    networks:
+      - ans-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+networks:
+  ans-network:
+    external: true
+    name: ans-network

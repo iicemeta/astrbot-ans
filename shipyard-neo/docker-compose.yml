@@ -1,0 +1,82 @@
+# Shipyard Neo（Bay + Gull）独立编排
+#
+# 职责：只提供沙箱控制面。容器创建、Cargo 卷、会话/技能元数据都归这里管。
+# AstrBot 通过共享网络 ans-network 用主机名 bay:8114 访问，不经过宿主机端口。
+#
+# 可移植性：所有路径都是相对【本文件所在目录】的相对路径，不含绝对路径、用户名、
+# 操作系统相关的挂载（例如 /etc/localtime）；时间和端口可用环境变量覆盖，
+# 不设置时取下面的默认值。整套目录放到任何 Docker 宿主机上都能直接跑。
+#
+# 前置：docker network create ans-network   （只需一次）
+# 启动：cd docker-composes/shipyard-neo && docker compose up -d
+# 带浏览器：docker compose --profile browser up -d
+# 升级：docker compose pull && docker compose up -d
+
+name: shipyard-neo
+
+services:
+  # ── Gull：所有 browser 类沙箱共用的 Chromium ──────────────
+  # 只有用到 browser-python 这个 profile 时才需要启动，因此挂在 profile 下。
+  gull-service:
+    image: ghcr.io/astrbotdevs/shipyard-neo-gull:latest
+    container_name: bay-gull
+    restart: unless-stopped
+    profiles: ["browser"]
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      GULL_MODE: shared
+      GULL_CDP_PORT: "9222"
+      AGENT_BROWSER_IDLE_TIMEOUT_MS: "600000" # 10 分钟回收空转的浏览器会话
+    volumes:
+      # 只读挂载 Cargo，Gull 需要直接读 /workspace 里的文件
+      - ./bay-cargos:/cargos:ro
+    networks:
+      - ans-network
+
+  # ── Bay：控制面，通过 docker.sock 动态创建 Ship / Gull 容器 ──
+  bay:
+    image: ghcr.io/astrbotdevs/shipyard-neo-bay:latest
+    container_name: bay
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      BAY_CONFIG_FILE: /app/config.yaml
+      # credentials.json（首启自动生成的 API Key）写到这里
+      BAY_DATA_DIR: /app/data
+      # 想固定 API Key 时取消注释（同时把 config.yaml 的 security.api_key 也填上，
+      # 否则这里会覆盖配置并成为唯一有效的 key）：
+      # BAY_API_KEY: "sk-bay-change-me-to-a-random-string"
+    ports:
+      # 默认绑在宿主机回环，只供调试：ssh -L 8114:127.0.0.1:8114 过去再用 curl。
+      # AstrBot 容器走 ans-network 用 bay:8114，跟这个映射无关。
+      # 要局域网直连 Bay 就设 BAY_BIND=0.0.0.0（注意 API Key 是唯一鉴权）。
+      - "${BAY_BIND:-127.0.0.1}:8114:8114"
+    volumes:
+      # Bay 要用宿主机的 Docker 守护进程去拉起 Ship 容器，必须给 socket。
+      # rootless / 自定义 socket 路径时用 DOCKER_SOCK 覆盖。
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
+      - ./config.yaml:/app/config.yaml:ro
+      # 元数据库 bay.db + credentials.json，必须持久化，否则重建容器等于重置
+      - ./bay-data:/app/data
+      # Cargo 工作区：宿主机目录 → Bay 内 /var/lib/bay/cargos
+      # 同一个宿主机路径会被 Bay 再去 bind 给 Ship 的 /workspace
+      - ./bay-cargos:/var/lib/bay/cargos
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8114/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - ans-network
+
+networks:
+  # 与 astrbot / napcat 各 compose 共用的外部网络，谁先启动谁后启动都无所谓
+  ans-network:
+    external: true
+    name: ans-network
