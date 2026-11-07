@@ -12,14 +12,17 @@ docker-composes/
 │   ├── config.yaml           # Bay 运行配置
 │   ├── bay-data/             # bay.db + credentials.json，必须留
 │   └── bay-cargos/           # 沙箱 /workspace 落盘位置，必须留
-└── napcat/                   # 预留，暂不写
+└── napcat/                   # 可选：QQ 协议端，不用 QQ 就不用起
+    ├── docker-compose.yml
+    ├── .env                  # 由 .env.example 复制，必须填 WEBUI_TOKEN
+    └── data/                 # qq 登录态 / config / plugins，删了要重新扫码
 ```
 
 ## 放到目标机器
 
 这套文件本身不含任何本机信息：**所有绑定路径都相对 compose 文件所在目录**，没有绝对路径、没有用户名、不假设宿主是 Linux 还是 Windows（也没挂 `/etc/localtime` 这类平台相关文件）。把 `docker-composes/` 整个目录原样拷到任意一台有 Docker 的机器上，进入对应子目录 `docker compose up -d` 即可。
 
-唯一的结构要求：`astrbot/` 与 `shipyard-neo/` 保持同级——AstrBot 要只读挂载 `../shipyard-neo/bay-data` 去读凭证。
+唯一的结构要求：`astrbot/` 与 `shipyard-neo/` 保持同级——AstrBot 要只读挂载 `../shipyard-neo/bay-data` 去读凭证。`napcat/` 与两者都无路径依赖，纯粹靠 `ans-network` 的主机名通信，放哪都行。
 
 ```bash
 rsync -a docker-composes/ <user>@<host>:<目标目录>/
@@ -41,10 +44,17 @@ rsync -a docker-composes/ <user>@<host>:<目标目录>/
 
 | 变量 | 默认值 | 作用 |
 |---|---|---|
-| `TZ` | `Asia/Shanghai` | 两个容器的时区；shell 里已 `export TZ` 则自动跟随 |
+| `TZ` | `Asia/Shanghai` | 三个容器的时区；shell 里已 `export TZ` 则自动跟随 |
 | `ASTRBOT_PORT` | `6185` | WebUI 映射到宿主机的端口（端口冲突时改） |
 | `BAY_BIND` | `127.0.0.1` | Bay 8114 绑定的宿主地址，改成 `0.0.0.0` 才允许外部访问 |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Bay 用的 Docker socket 路径（rootless 环境不是这个） |
+| `WEBUI_TOKEN` | **无，必填** | NapCat WebUI 的登录口令，写在 `napcat/.env` |
+| `NAPCAT_WEBUI_BIND` | `127.0.0.1` | NapCat 6099 绑定的宿主地址 |
+| `NAPCAT_WEBUI_PORT` | `6099` | NapCat WebUI 的宿主端口 |
+| `NAPCAT_MODE` | `astrbot` | 首次启动生成的 OneBot 配置模板（只在无配置时生效） |
+| `ONEBOT_URL` | 空 | 仅当 `NAPCAT_MODE=reverse_ws` 时使用，形如 `ws://astrbot:6199/ws` |
+| `QQ_ACCOUNT` | 空 | 可选，直接指定登录的 QQ 号，跳过账号选择 |
+| `NAPCAT_UID` / `NAPCAT_GID` | `0` / `0` | QQ 客户端在容器内的运行 UID/GID |
 
 `cargo.host_root_path` 故意没做成变量：它属于 Bay 的应用配置，且**默认应保持 `null`**（自动探测），理由见「已知边界」第 4 条。
 
@@ -102,13 +112,27 @@ Endpoint 必须写容器名 `bay`，不能写 `127.0.0.1:8114`——AstrBot 是�
 
 保存后不应该出现红色告警。若提示找不到凭证，先确认 `shipyard-neo/bay-data/credentials.json` 存在。
 
+### 4. 可选：起 NapCat（要用 QQ 才需要）
+
+```bash
+cd docker-composes/napcat
+cp .env.example .env
+sed -i "s|^WEBUI_TOKEN=.*|WEBUI_TOKEN=$(openssl rand -hex 24)|" .env   # 或手工填
+docker compose up -d
+docker compose logs -f napcat     # 登录二维码就在日志里
+```
+
+细节（登录、反向 WS、掉线重连、数据目录）见文末「NapCat」一节。
+
 ## 端口与访问
 
 | 端口 | 绑定位置 | 用途 | 怎么访问 |
 |---|---|---|---|
 | 6185 | `0.0.0.0`（可用 `ASTRBOT_PORT` 改宿主机端口） | AstrBot WebUI | `http://<宿主IP>:6185`，需安全组/防火墙放行；建议前面挂反代 + HTTPS |
 | 8114 | `127.0.0.1`（可用 `BAY_BIND` 改） | Bay API，仅供调试 | `ssh -L 8114:127.0.0.1:8114 <宿主>`，或 `docker exec bay curl ...` |
+| 6099 | `127.0.0.1`（可用 `NAPCAT_WEBUI_BIND` / `NAPCAT_WEBUI_PORT` 改） | NapCat WebUI | `ssh -L 6099:127.0.0.1:6099 <宿主>` 后开 `http://127.0.0.1:6099/webui` |
 | 6199 | 未映射 | OneBot v11 WS | NapCat 走 `astrbot:6199`，不需要宿主机端口 |
+| 3000 / 3001 | 未映射 | NapCat 正向 HTTP / WS | 本编排用反向连接，用不到；要改用正向再自己放开 |
 | 沙箱端口 | 不映射 | Ship / Gull | 只在 `ans-network` 内部互通 |
 
 8114 只绑回环是刻意的：Bay 的 API Key 就是唯一鉴权，没必要暴露到公网。AstrBot 用 `http://bay:8114` 走容器网络，跟这个映射无关。
@@ -123,7 +147,7 @@ Endpoint 必须写容器名 `bay`，不能写 `127.0.0.1:8114`——AstrBot 是�
 # Bay 存活（容器内自检，不依赖端口映射）
 docker exec bay curl -sf http://localhost:8114/health
 
-# 三个容器在同一张网里
+# 各容器是否在同一张网里（应当看到 astrbot bay napcat）
 docker network inspect ans-network --format '{{range .Containers}}{{.Name}} {{end}}'
 
 # 反向连通性：Bay 容器内能否解析并访问 astrbot
@@ -148,7 +172,7 @@ docker pull ghcr.io/astrbotdevs/shipyard-neo-ship:latest
 docker pull ghcr.io/astrbotdevs/shipyard-neo-gull:latest
 ```
 
-已在运行的沙箱用的是旧镜像，要换新镜像得让沙箱重建（TTL 到期或手动删）。
+已在运行的沙箱用的是旧镜像，要换新镜像得让沙箱重建（TTL 到期或手动删）。NapCat 拉新镜像后登录态不会丢（在 `data/qq/` 里），但 OneBot 配置若有 schema 变更，需要去 WebUI 核对一眼。
 
 ## 已知边界（不是配置能解决的）
 
@@ -156,22 +180,71 @@ docker pull ghcr.io/astrbotdevs/shipyard-neo-gull:latest
 2. **重建沙箱等于换新工作区。** AstrBot 的 `create_sandbox` 只传 profile 和 ttl，不带 `cargo_id`，Bay 就会建托管 cargo，删沙箱时级联删掉。重建发生在探活失败、AstrBot 重启、TTL 过期这几种情况。想跨重启保留数据，需要 AstrBot 支持外部 cargo，属于上游改动。
 3. **`bay-data` / `bay-cargos` 必须留在宿主机磁盘。** 这两个目录被删 = 元数据 + 凭证 + 全部工作区一起没。别把它们放 tmpfs 或容器可写层。
 4. **profile 的 `env` 里不要写带冒号的值。** Bay 用 `:` 把 `profile.env` 拼成 `BAY_PROFILE_ENV`（`pkgs/bay/app/drivers/docker/docker.py:303`），Ship 的 `entrypoint.sh:14` 再按 `:` 拆开写进 `/workspace/.bay_env.sh`，而这个文件在每条 shell / python 前都会被 source。所以 `SOME_URL=https://...` 会被截断成 `SOME_URL=https`，并反过来覆盖容器里正确的值。当前配置只放了 `TZ`，不受影响；要加 HTTP 代理请用 `config.yaml` 顶层的 `proxy` 段（Bay 有自己的注入通道），别塞进 `profile.env`。沙箱内的 pip 用镜像默认的官方源，不做替换。
-4. **cargo 目录要靠宿主机路径 bind 进沙箱。** Bay 自己只看到容器内路径 `/var/lib/bay/cargos`，但它要交给 Docker 的是**宿主机**上的绝对路径。标准 Linux 宿主机上 Bay 会读 `/proc/self/mountinfo` 自动探测，所以 `host_root_path: null` 在任何机器上都成立。只有 rootless Docker、DinD（里面再套一层）、或路径经过额外映射时探测才会失准，症状是**沙箱里 `/workspace` 为空且不报错**。这种情况下填写的值因部署位置而异，先查再填：
+5. **cargo 目录要靠宿主机路径 bind 进沙箱。** Bay 自己只看到容器内路径 `/var/lib/bay/cargos`，但它要交给 Docker 的是**宿主机**上的绝对路径。标准 Linux 宿主机上 Bay 会读 `/proc/self/mountinfo` 自动探测，所以 `host_root_path: null` 在任何机器上都成立。只有 rootless Docker、DinD（里面再套一层）、或路径经过额外映射时探测才会失准，症状是**沙箱里 `/workspace` 为空且不报错**。这种情况下填写的值因部署位置而异，先查再填：
 
    ```bash
    docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/bay/cargos"}}{{.Source}}{{end}}{{end}}' bay
    ```
 
    把输出（宿主机上那个 `bay-cargos` 的绝对路径）写进 `config.yaml` 的 `cargo.host_root_path`，然后 `docker compose restart bay`。
-5. **Bay 持有 docker.sock（读写）。** 这是它创建沙箱容器的必要权限，等价于宿主机 root。这张网里别放不可信的容器。
-6. **凭证自动发现依赖 AstrBot 以 root 运行。** `credentials.json` 由 Bay 写成 `0600`、属主 root；当前 `soulter/astrbot` 镜像没有 `USER` 指令（即 root），所以能读。哪天上游改成非 root 用户，这条自动发现会失效，届时改为在后台手工填 Access Token。
+6. **Bay 持有 docker.sock（读写）。** 这是它创建沙箱容器的必要权限，等价于宿主机 root。这张网里别放不可信的容器。
+7. **凭证自动发现依赖 AstrBot 以 root 运行。** `credentials.json` 由 Bay 写成 `0600`、属主 root；当前 `soulter/astrbot` 镜像没有 `USER` 指令（即 root），所以能读。哪天上游改成非 root 用户，这条自动发现会失效，届时改为在后台手工填 Access Token。
 
-## NapCat（后续）
+## NapCat
 
-预留目录 `napcat/`。写的时候只需要：
+QQ 协议端。**可选组件**：不用 QQ 就不用起，跟沙箱功能完全无关。
 
-- 同样声明 `networks: ans-network: external: true`；
-- 反向 WS 地址填 `ws://astrbot:6199/ws`（主机名直连，AstrBot 的 6199 不必映射到宿主机）；
-- 自己的配置目录挂到 `/app/napcat/config`，并持久化 QQ 登录态。
+### 方向先搞清
 
-AstrBot 那边的 `6199` 端口映射在 `astrbot/docker-compose.yml` 里已经注释保留，需要外部客户端时才放开。
+AstrBot 的 `aiocqhttp` 适配器是**服务端**（`ws_reverse_host` / `ws_reverse_port`，默认 `0.0.0.0:6199`），NapCat 是**客户端**，主动连过来。所以：
+
+- 反向 WS 地址是 `ws://astrbot:6199/ws`，靠 `ans-network` 的主机名解析；
+- AstrBot 的 6199 **不需要**映射到宿主机，NapCat 也不需要开放 3000/3001；
+- 只有 NapCat 的 WebUI（6099）需要宿主端口，默认绑回环。
+
+### 首次启动会生成什么
+
+`MODE=astrbot` 是镜像内置的模板，等价于下面这段配置（`templates/templates/astrbot.json`）：
+
+```json
+{ "network": { "websocketClients": [ {
+  "enable": true, "name": "rws", "url": "ws://astrbot:6199/ws",
+  "messagePostFormat": "array", "token": "", "heartInterval": 30000, "reconnectInterval": 30000
+} ] } }
+```
+
+它只在 `data/config/onebot11.json` **不存在**时被写入。之后改 `MODE` 不会有任何效果——要改就走 WebUI 的「网络配置」，改动会落到 `data/config/` 里并持久化。
+
+同理，`WEBUI_TOKEN` 只在 `data/config/webui.json` 缺失时用来初始化，之后就归 `webui.json` 管。**改了 `.env` 里的 token 但 WebUI 还是旧口令，就是这个原因**，删 `data/config/webui.json` 重启才会重新初始化。
+
+### 登录
+
+两种方式，都要扫码：
+
+1. **日志二维码**：`docker compose logs -f napcat`，往上翻到二维码，手机 QQ 扫；
+2. **WebUI 快速登录**：`ssh -L 6099:127.0.0.1:6099 <宿主>` 然后浏览器开 `http://127.0.0.1:6099/webui`，输入 `WEBUI_TOKEN`，在那里选账号并扫码。
+
+登录态存在 `data/qq/`（容器内 `/app/.config/QQ`）。**这个目录删了就要重新扫码**，换镜像、重建容器都不会掉线。
+
+### 让它跑得稳的几个设置
+
+- **`ACCOUNT`**：填上 QQ 号会以 `-q <号>` 启动，跳过 WebUI 里的账号选择。仍然需要扫码或快速登录，不是免登录。
+- **`NAPCAT_UID` / `NAPCAT_GID`**：默认 `0`（root）。改成非 0 时，`data/` 下三个目录必须允许该 UID 读写，否则 QQ 写不了登录态，表现是扫完码又掉回登录页。
+- **`shm_size: 256m`**：QQ 是 Electron 应用，默认 64MB 的 `/dev/shm` 在部分内核上会让渲染进程崩，日志里能看到莫名其妙的退出。这个值我按常见 Electron 需求给的，不是官方要求。
+
+### 排错顺序
+
+```bash
+# 1. NapCat 是否连上了 AstrBot（日志里应看到反向 WS 已连接 / 收到心跳）
+docker compose logs napcat | tail -40
+
+# 2. 容器内能否解析并连通 astrbot:6199
+docker exec napcat getent hosts astrbot
+docker exec napcat bash -c 'exec 3<>/dev/tcp/astrbot/6199 && echo tcp-ok'
+
+# 3. AstrBot 侧是否收到连接（日志里 aiocqhttp 相关行）
+docker logs astrbot | grep -i -E "aiocqhttp|websocket" | tail -20
+```
+
+连不上最常见的原因是 AstrBot 后台没启用 QQ 平台、或者启用了但端口不是 6199（改过就要在 `onebot11.json` 里同步改 URL）。
+

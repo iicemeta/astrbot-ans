@@ -1,0 +1,8 @@
+# 运行时数据：都不该进版本库
+**/data/
+**/bay-data/
+**/bay-cargos/
+
+# 口令：只提交 .env.example（这个模式匹配不到 .env.example，无需额外放行）
+.env
+**/.env
