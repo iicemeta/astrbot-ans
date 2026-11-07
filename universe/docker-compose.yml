@@ -1,0 +1,169 @@
+# AstrBot + Shipyard Neo + NapCat 联合编排
+#
+# 用途：一台机器上一条 `docker compose up -d` 起全部，适合单机自用或整体迁移。
+# 与 docker-composes/{astrbot,shipyard-neo,napcat}/ 那三份【互斥】：服务名和
+# container_name 完全相同，两套同时跑会抢同名容器与端口，只能选一种方式部署。
+#
+# 数据全部落在本文件所在目录下（目录已建好，.gitignore 已忽略其内容）：
+#   ./astrbot/data                     → AstrBot 的 /AstrBot/data
+#   ./shipyard-neo/bay-data            → Bay 的 /app/data（bay.db + credentials.json）
+#   ./shipyard-neo/bay-cargos          → 沙箱 /workspace，同时被 gull 挂成 /cargos
+#   ./napcat/data/{qq,config,plugins}  → QQ 登录态 / OneBot 配置 / 插件
+#
+# 可移植性：路径全部相对【本文件所在目录】，不含绝对路径、用户名、OS 假设；
+# 时区、端口、socket 路径可用环境变量覆盖。
+#
+# 前置（只需一次）：docker network create ans-network
+# 启动：cp .env.example .env 填好 WEBUI_TOKEN → docker compose up -d
+# 升级：docker compose pull && docker compose up -d
+
+name: ans
+
+services:
+  # ── Bay：控制面。通过 docker.sock 动态创建 Ship / Gull 容器 ──────────
+  # 必须最先可用（不是最先启动，而是第一次工具调用前就绪）。
+  bay:
+    image: ghcr.io/astrbotdevs/shipyard-neo-bay:latest
+    container_name: bay
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      BAY_CONFIG_FILE: /app/config.yaml
+      # credentials.json（首启自动生成的 API Key）写到这里
+      BAY_DATA_DIR: /app/data
+      # 想固定 API Key 时取消注释（同时把 config.yaml 的 security.api_key 也填上，
+      # 否则这里会覆盖配置并成为唯一有效的 key）：
+      # BAY_API_KEY: "sk-bay-change-me-to-a-random-string"
+    ports:
+      # 默认只绑回环，供调试：ssh -L 8114:127.0.0.1:8114 过去再用 curl。
+      # AstrBot 走 ans-network 用 bay:8114，跟这个映射无关。
+      - "${BAY_BIND:-127.0.0.1}:8114:8114"
+    volumes:
+      # Bay 要用宿主机的 Docker 守护进程拉起沙箱容器，必须给 socket
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
+      - ./shipyard-neo/config.yaml:/app/config.yaml:ro
+      # 元数据库 bay.db + credentials.json，删掉等于重置
+      - ./shipyard-neo/bay-data:/app/data
+      # Cargo 工作区：宿主机目录 → Bay 内 /var/lib/bay/cargos
+      # 同一个宿主机路径会被 Bay 再 bind 给 Ship 的 /workspace
+      - ./shipyard-neo/bay-cargos:/var/lib/bay/cargos
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8114/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - ans-network
+
+  # ── Gull：共用 Chromium，只给 browser 类 profile 用 ─────────────────
+  # 联合版默认启动它（"起全部"）。不做浏览器自动化时把整个服务注释掉即可，
+  # Bay 只在真正执行 browser 能力时才连它，不启动不影响 python 沙箱。
+  gull-service:
+    image: ghcr.io/astrbotdevs/shipyard-neo-gull:latest
+    container_name: bay-gull
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      GULL_MODE: shared
+      GULL_CDP_PORT: "9222"
+      AGENT_BROWSER_IDLE_TIMEOUT_MS: "600000" # 10 分钟回收空转的浏览器会话
+    volumes:
+      # 必须【可写】：shared 模式下 gull 把每个沙箱的浏览器数据写到
+      # /cargos/bay-cargo-<cargo_id>/.browser/profile（pkgs/gull/app/main.py:43-60），
+      # 截图 / pdf / upload 也落这里；挂 :ro 会让浏览器启动即失败。
+      - ./shipyard-neo/bay-cargos:/cargos
+    networks:
+      - ans-network
+
+  # ── AstrBot：机器人主体 + WebUI，Bay 的客户端 ──────────────────────
+  astrbot:
+    image: soulter/astrbot:latest
+    container_name: astrbot
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${ASTRBOT_PORT:-6185}:6185" # WebUI
+      # 6199 是 OneBot v11 的 WS 端口，NapCat 走容器名直连，不需暴露；
+      # 确实要外部客户端连再放开：
+      # - "6199:6199"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 凭证自动发现：指向下面只读挂载的 Bay 数据目录
+      BAY_DATA_DIR: /bay-data
+    volumes:
+      - ./astrbot/data:/AstrBot/data
+      # 只读挂载 Bay 的凭证目录。Bay 没启动过时这里是空的，
+      # AstrBot 在首次建沙箱时才读取，所以启动顺序不敏感。
+      - ./shipyard-neo/bay-data:/bay-data:ro
+    networks:
+      - ans-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+  # ── NapCat：QQ 协议端，主动反连 astrbot:6199 ───────────────────────
+  # 不用 QQ 就把这个服务注释掉，不影响其他三个。
+  napcat:
+    image: mlikiowa/napcat-docker:latest
+    container_name: napcat
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+
+      # 首次启动生成的 OneBot 配置模板：
+      #   astrbot    → 反向 WS 到 ws://astrbot:6199/ws（默认，与本编排配套）
+      #   reverse_ws → 反向 WS，地址取 ONEBOT_URL
+      #   ws         → 正向 WS 服务端，需要自己映射 3001
+      # 注意：只在 /app/napcat/config/onebot11.json 不存在时生效，之后改这里无效，
+      #       要去 WebUI 的「网络配置」里改。
+      MODE: ${NAPCAT_MODE:-astrbot}
+      ONEBOT_URL: ${ONEBOT_URL:-}
+
+      # WebUI（6099）的登录口令。容器只在 webui.json 缺失时用它初始化。
+      # :? 表示必填，没设会直接报错退出——这是唯一一项必须先填的。
+      WEBUI_TOKEN: ${WEBUI_TOKEN:?set WEBUI_TOKEN in .env}
+
+      # QQ 客户端在容器内的 UID/GID，默认 0（root）最省事
+      NAPCAT_UID: ${NAPCAT_UID:-0}
+      NAPCAT_GID: ${NAPCAT_GID:-0}
+
+      # 可选：直接指定登录的 QQ 号（传 -q），省去在 WebUI 里选账号
+      ACCOUNT: ${QQ_ACCOUNT:-}
+
+    ports:
+      # 只有 WebUI 需要宿主端口，默认只绑回环：
+      # ssh -L 6099:127.0.0.1:6099 过去访问。要对外再改 NAPCAT_WEBUI_BIND。
+      - "${NAPCAT_WEBUI_BIND:-127.0.0.1}:${NAPCAT_WEBUI_PORT:-6099}:6099"
+
+    volumes:
+      - ./napcat/data/qq:/app/.config/QQ          # 登录态，删了要重新扫码
+      - ./napcat/data/config:/app/napcat/config   # OneBot / WebUI 配置
+      - ./napcat/data/plugins:/app/napcat/plugins # 插件
+
+    # QQ 是 Electron 应用，默认 64MB 的 /dev/shm 在部分内核上会让渲染进程崩
+    shm_size: "256m"
+
+    networks:
+      - ans-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+networks:
+  # 外部网络，由 `docker network create ans-network` 预先创建。
+  # 用 external 而不是让 compose 自己建，是为了与拆分版（以及 Bay 内部的
+  # driver.docker.network 配置）保持同一个网络名，跨部署方式可以互通。
+  ans-network:
+    external: true
+    name: ans-network

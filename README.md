@@ -1,10 +1,15 @@
 # docker-composes
 
-按「一个服务一个 compose 项目」拆分部署，互不干扰；只共享一张外部网络 `ans-network`，容器间用主机名直连。
+两种部署方式，**二选一**（两边服务名与 `container_name` 完全相同，同时启动会抢同名容器和端口）：
+
+- **拆分**：`astrbot/`、`shipyard-neo/`、`napcat/` 各自一个 compose 项目，可以单独升级、单独重启；
+- **联合**：`universe/` 里一个 compose 起全部，数据目录自包含，适合单机自用或整体迁移。
+
+两者共用同一张外部网络 `ans-network`，容器间用主机名直连。
 
 ```
 docker-composes/
-├── astrbot/
+├── astrbot/                  # 方式 A：拆分部署
 │   ├── docker-compose.yml    # 机器人主体 + WebUI
 │   └── data/                 # 首次启动后生成（挂到容器 /AstrBot/data）
 ├── shipyard-neo/
@@ -12,17 +17,26 @@ docker-composes/
 │   ├── config.yaml           # Bay 运行配置
 │   ├── bay-data/             # bay.db + credentials.json，必须留
 │   └── bay-cargos/           # 沙箱 /workspace 落盘位置，必须留
-└── napcat/                   # 可选：QQ 协议端，不用 QQ 就不用起
+├── napcat/                   # 可选：QQ 协议端，不用 QQ 就不用起
+│   ├── docker-compose.yml
+│   ├── .env                  # 由 .env.example 复制，必须填 WEBUI_TOKEN
+│   └── data/                 # qq 登录态 / config / plugins，删了要重新扫码
+└── universe/                 # 方式 B：联合部署，一条命令起全部
     ├── docker-compose.yml
-    ├── .env                  # 由 .env.example 复制，必须填 WEBUI_TOKEN
-    └── data/                 # qq 登录态 / config / plugins，删了要重新扫码
+    ├── .env.example          # 复制成 .env，填 WEBUI_TOKEN
+    ├── astrbot/data/
+    ├── shipyard-neo/
+    │   ├── config.yaml       # 独立副本，与上面那份不自动同步
+    │   ├── bay-data/
+    │   └── bay-cargos/
+    └── napcat/data/{qq,config,plugins}
 ```
 
 ## 放到目标机器
 
 这套文件本身不含任何本机信息：**所有绑定路径都相对 compose 文件所在目录**，没有绝对路径、没有用户名、不假设宿主是 Linux 还是 Windows（也没挂 `/etc/localtime` 这类平台相关文件）。把 `docker-composes/` 整个目录原样拷到任意一台有 Docker 的机器上，进入对应子目录 `docker compose up -d` 即可。
 
-唯一的结构要求：`astrbot/` 与 `shipyard-neo/` 保持同级——AstrBot 要只读挂载 `../shipyard-neo/bay-data` 去读凭证。`napcat/` 与两者都无路径依赖，纯粹靠 `ans-network` 的主机名通信，放哪都行。
+拆分版唯一的结构要求：`astrbot/` 与 `shipyard-neo/` 保持同级——AstrBot 要只读挂载 `../shipyard-neo/bay-data` 去读凭证。`napcat/` 与两者都无路径依赖，纯粹靠 `ans-network` 的主机名通信，放哪都行。联合版（`universe/`）没有这个限制，它内部路径自洽。
 
 ```bash
 rsync -a docker-composes/ <user>@<host>:<目标目录>/
@@ -44,11 +58,11 @@ rsync -a docker-composes/ <user>@<host>:<目标目录>/
 
 | 变量 | 默认值 | 作用 |
 |---|---|---|
-| `TZ` | `Asia/Shanghai` | 三个容器的时区；shell 里已 `export TZ` 则自动跟随 |
+| `TZ` | `Asia/Shanghai` | 所有容器的时区；shell 里已 `export TZ` 则自动跟随 |
 | `ASTRBOT_PORT` | `6185` | WebUI 映射到宿主机的端口（端口冲突时改） |
 | `BAY_BIND` | `127.0.0.1` | Bay 8114 绑定的宿主地址，改成 `0.0.0.0` 才允许外部访问 |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Bay 用的 Docker socket 路径（rootless 环境不是这个） |
-| `WEBUI_TOKEN` | **无，必填** | NapCat WebUI 的登录口令，写在 `napcat/.env` |
+| `WEBUI_TOKEN` | **无，必填** | NapCat WebUI 的登录口令；拆分版写在 `napcat/.env`，联合版写在 `universe/.env` |
 | `NAPCAT_WEBUI_BIND` | `127.0.0.1` | NapCat 6099 绑定的宿主地址 |
 | `NAPCAT_WEBUI_PORT` | `6099` | NapCat WebUI 的宿主端口 |
 | `NAPCAT_MODE` | `astrbot` | 首次启动生成的 OneBot 配置模板（只在无配置时生效） |
@@ -58,15 +72,64 @@ rsync -a docker-composes/ <user>@<host>:<目标目录>/
 
 `cargo.host_root_path` 故意没做成变量：它属于 Bay 的应用配置，且**默认应保持 `null`**（自动探测），理由见「已知边界」第 4 条。
 
-## 为什么不用一个 compose
+## 拆分 vs 联合怎么选
 
-单个 compose 里把 AstrBot 和 Bay 混在一起，`docker compose pull` 会把两边一起升级，而且一旦要单独重建 Bay 就得带上 AstrBot。分开之后：
+| | 拆分（默认） | 联合（`universe/`） |
+|---|---|---|
+| 升级 | 每个目录独立 `pull && up -d`，互不影响 | `docker compose pull && up -d` 一起走；只想动一个服务时 `docker compose up -d --no-deps bay` |
+| 迁移 | 需保持 `astrbot/` 与 `shipyard-neo/` 同级 | 拷 `universe/` 一个目录即可 |
+| 变量入口 | 每个目录一个 `.env` | 一个 `.env` |
+| 适合 | 长期维护、要单独重启或回滚某个服务 | 单机自用、一条命令起全、换机器整体搬 |
 
-- 每边独立 `pull && up -d`，升级互不影响；
-- 全程只用官方镜像，不 build、不改上游代码，自动更新链路完整；
-- 跨项目通信靠外部网络，不靠 `depends_on`（跨 compose 项目本来也不支持）。
+两者的共同点：只用官方镜像，不 build、不改上游代码，自动更新链路完整；跨服务通信一律靠 `ans-network` 的主机名，不用 `depends_on`——它只管启动先后、不等服务就绪，反而会掩盖真实依赖（网络必须先存在、Bay 必须先就绪）。
 
-## 启动
+## 联合部署（universe/，一条命令）
+
+四个服务定义在同一个 compose 项目（`name: ans`）里，共享 `ans-network`，数据全部落在 `universe/` 目录下，整个目录拷走即可迁移。
+
+```bash
+# 前置：网络若还没建（拆分版已经建过就跳过这行）
+docker network inspect ans-network >/dev/null 2>&1 || docker network create ans-network
+
+cd docker-composes/universe
+# 数据目录（已存在时无副作用）。用 git 拿到的副本不会带空目录，这步别省：
+# 靠 Docker 自动创建的话目录属主是 root，之后宿主上手工看文件不方便。
+mkdir -p astrbot/data shipyard-neo/bay-data shipyard-neo/bay-cargos \
+         napcat/data/qq napcat/data/config napcat/data/plugins
+
+cp .env.example .env
+# 填 WEBUI_TOKEN，生成一个：
+#   openssl rand -hex 24
+docker compose up -d
+docker compose ps
+```
+
+`WEBUI_TOKEN` 是整个文件里唯一的必填项（`${WEBUI_TOKEN:?}`）。不想用 QQ 就把它留空并跳过 NapCat：
+
+```bash
+docker compose up -d bay gull-service astrbot
+```
+
+数据落点（目录都已建好，`.gitignore` 已忽略内容）：
+
+| 宿主机路径 | 容器内 | 内容 |
+|---|---|---|
+| `universe/astrbot/data` | `/AstrBot/data` | 配置、插件、技能、会话 |
+| `universe/shipyard-neo/bay-data` | `/app/data` | `bay.db` + `credentials.json` |
+| `universe/shipyard-neo/bay-cargos` | `/var/lib/bay/cargos`、gull 的 `/cargos` | 沙箱 `/workspace` |
+| `universe/napcat/data/qq` | `/app/.config/QQ` | QQ 登录态 |
+| `universe/napcat/data/config` | `/app/napcat/config` | OneBot / WebUI 配置 |
+| `universe/napcat/data/plugins` | `/app/napcat/plugins` | 插件 |
+
+几个和拆分版不同的地方：
+
+- **gull 默认启动**，不再挂在 `profiles` 下（联合版的目的就是一次起全）。不用浏览器自动化时按上面的方式挑服务起，或者把该服务整段注释掉；
+- **`config.yaml` 是独立副本**（`universe/shipyard-neo/config.yaml`），和 `../shipyard-neo/config.yaml` 不会自动同步，改配置时注意改的是哪一份；
+- **`universe/.env` 是唯一的变量入口**，不像拆分版那样每个目录一个 `.env`。
+
+从拆分版切过来：先 `docker compose down` 停掉旧栈（在各自目录里），把 `astrbot/data`、`shipyard-neo/bay-data`、`shipyard-neo/bay-cargos`、`napcat/data/*` 的内容分别拷进对应新目录，再起联合版。cargo 目录名（`bay-cargo-<id>`）不要改，Bay 靠名字重新拼路径。
+
+## 拆分部署（逐个起）
 
 ### 0. 一次性建网络
 
@@ -192,7 +255,7 @@ docker compose logs -f napcat     # 登录二维码就在日志里
 # Bay 存活（容器内自检，不依赖端口映射）
 docker exec bay curl -sf http://localhost:8114/health
 
-# 各容器是否在同一张网里（应当看到 astrbot bay napcat）
+# 各容器是否在同一张网里（拆分版：astrbot bay napcat；联合版另有 bay-gull）
 docker network inspect ans-network --format '{{range .Containers}}{{.Name}} {{end}}'
 
 # 反向连通性：Bay 容器内能否解析并访问 astrbot
@@ -207,7 +270,11 @@ docker exec bay ls -l /var/run/docker.sock
 ## 升级
 
 ```bash
-docker compose pull && docker compose up -d   # 各自目录里执行
+# 拆分版：在 astrbot/、shipyard-neo/、napcat/ 各自目录里分别执行
+docker compose pull && docker compose up -d
+
+# 联合版：一条命令升级全部（只想动一个服务时加 --no-deps）
+cd universe && docker compose pull && docker compose up -d
 ```
 
 镜像缓存在守护进程所在主机上，跟你在哪台机器敲命令无关。Bay 的 `image_pull_policy` 设成了 `if_not_present`，建沙箱不会每次去拉 Ship 镜像；想让沙箱镜像也跟着升级，额外执行一次：
