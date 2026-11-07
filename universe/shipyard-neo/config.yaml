@@ -53,7 +53,8 @@ cargo:
   #   docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/bay/cargos"}}{{.Source}}{{end}}{{end}}' bay
   host_root_path: null
 
-  # 单个 cargo 的体积上限；超出后写入会失败
+  # 仅写入 cargo 记录的元数据，Docker 驱动【不做】实际配额（不会因此拒绝写入）。
+  # 要真限制体积得靠文件系统层面的 quota。
   default_size_limit_mb: 1024
   # 沙箱内挂载点，固定 /workspace，不要改（AstrBot 的文件工具默认相对此路径）
   mount_path: "/workspace"
