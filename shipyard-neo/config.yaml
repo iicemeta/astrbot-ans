@@ -89,8 +89,15 @@ warm_pool:
 
 profiles:
   # 说明：每个 profile 的 env 会被注入到对应沙箱容器（Bay 侧实现：
-  # docker.py 把 profile.env 原样拼成容器 Env），没有全局共享 env，
-  # 所以时区、pip 源这类变量要在每个 profile 里各写一份。
+  # docker.py 把 profile.env 拼成容器 Env），没有全局共享 env，
+  # 所以时区这类变量要在每个 profile 里各写一份。
+  #
+  # ⚠ env 的值【不要包含冒号】：Bay 会用 ':' 把 profile.env 拼成 BAY_PROFILE_ENV
+  #   （pkgs/bay/app/drivers/docker/docker.py:303），Ship 的 entrypoint 再按 ':'
+  #   拆开写进 /workspace/.bay_env.sh（pkgs/ship/entrypoint.sh:14）。
+  #   带冒号的值（典型是 URL）会被截断，且 .bay_env.sh 在每条 shell/python
+  #   执行前都会被 source，反而会盖掉容器里正确的值。代理/镜像源一类请走镜像自带的
+  #   默认值，或用不含冒号的变量间接指向。
   # ── 标准 Python 沙箱（AstrBot 默认就用这个）────────────────
   - id: python-default
     description: "Standard Python sandbox with filesystem and shell access"
@@ -109,10 +116,8 @@ profiles:
     warm_pool_size: 0
     env:
       TZ: "Asia/Shanghai"
-      # pip 源（沙箱容器内的环境变量，pip install 直接用；env 优先级高于 pip.conf）
-      PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
-      # 若换成 http:// 的镜像源，才需要放行 insecure host：
-      # PIP_TRUSTED_HOST: "pypi.tuna.tsinghua.edu.cn"
+      # pip 源：指向 cargo 里的配置文件（内容与创建方式见 README「pip 镜像源」）
+      PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
 
   # ── 数据科学沙箱（算力更足）────────────────────────────
   - id: python-data
@@ -131,7 +136,7 @@ profiles:
     warm_pool_size: 0
     env:
       TZ: "Asia/Shanghai"
-      PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+      PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
 
   # ── Python + 浏览器（走 gull-service 共用 Chromium）────────
   - id: browser-python
@@ -152,7 +157,7 @@ profiles:
           - browser
         env:
           TZ: "Asia/Shanghai"
-          PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+          PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
     idle_timeout: 1800
     warm_pool_size: 0
 
