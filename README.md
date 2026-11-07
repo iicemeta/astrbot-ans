@@ -79,12 +79,17 @@ docker network inspect ans-network >/dev/null 2>&1 || docker network create ans-
 ```bash
 cd docker-composes/shipyard-neo
 mkdir -p bay-data bay-cargos        # 预先建成当前用户所有，避免由 Docker 以 root 创建
-docker compose up -d              # 只起 bay
-docker compose --profile browser up -d   # 需要浏览器能力时再带上 gull
+
+docker compose up -d                     # 只起 bay（不用浏览器能力）
+# 或者
+docker compose --profile browser up -d   # 起 bay + gull（要用浏览器能力，见下文专节）
+
 docker compose logs -f bay
 ```
 
 首启会做三件事：建库 `bay-data/bay.db`、生成 API Key 写进 `bay-data/credentials.json`、初始化 `bay-cargos/`。
+
+`gull-service` 挂在 `browser` profile 下（`docker-compose.yml:24`），所以不带 `--profile browser` 时它不会被创建。只想让它在自己机器上常驻，把那一行 `profiles: ["browser"]` 删掉即可。
 
 ### 2. 再起 AstrBot
 
@@ -105,14 +110,54 @@ docker compose logs -f astrbot
 | Booter | `shipyard_neo` |
 | Endpoint | `http://bay:8114` |
 | Access Token | **留空**（容器里挂了 `/bay-data`，会自动读 `credentials.json`） |
-| Profile | `python-default` |
+| Profile | 不用浏览器填 `python-default`；要用浏览器填 `browser-python`（见下一节） |
 | TTL | `0`（见下面「已知边界」第 1 条，建议关掉 TTL 交给空闲回收） |
 
 Endpoint 必须写容器名 `bay`，不能写 `127.0.0.1:8114`——AstrBot 是从自己容器里发起请求的，回环地址指向它自己。
 
 保存后不应该出现红色告警。若提示找不到凭证，先确认 `shipyard-neo/bay-data/credentials.json` 存在。
 
-### 4. 可选：起 NapCat（要用 QQ 才需要）
+### 4. 可选：启用浏览器能力
+
+三个条件必须同时满足，缺一个浏览器工具就用不了：
+
+**① gull 容器在跑**
+
+```bash
+cd docker-composes/shipyard-neo
+docker compose --profile browser up -d
+
+# 确认容器起来了（compose ps 默认不显示未启用 profile 的服务，用这个更准）
+docker ps --filter name=bay-gull --format '{{.Names}} {{.Status}}'
+```
+
+**② 后台 Profile 填 `browser-python`**
+
+`shipyard_neo_profile` 的默认值是 `python-default`（`astrbot/core/config/default.py:193`）。只要它非空，AstrBot 就直接用，不会走自动选择；于是拿到的是纯 Python 沙箱，capabilities 里没有 `browser`，主 Agent 就不注册浏览器工具。
+
+留空也可以——`_resolve_profile()` 会按「含 browser 优先、能力数更多」挑，`browser-python` 有 4 项能力，胜出——但显式填更可控。
+
+> 一个很隐蔽的坑：**第一轮对话有浏览器工具，第二轮反而没了。** 首次请求时沙箱还没建，`session_booter` 里没有缓存，AstrBot 拿不到 capabilities，就保守地把三个浏览器工具全挂上（`astrbot/core/astr_main_agent/computer_use.py:208-214`）；第二轮 booter 已在缓存里，capabilities 读出来是 `python-default`，浏览器工具就被撤掉了。遇到「刚才还能用、现在没了」，先回来检查这一项。
+
+**③ TTL 设 `0`**
+
+浏览器自动化容易跑过一小时，而 TTL 到期会连工作区一起删（「已知边界」第 1 条）。
+
+**如果 Profile 选对了但 gull 没起**：建箱仍然成功，Bay 只在真正执行 browser 能力时才连 gull（`pkgs/bay/app/router/capability/capability.py:271-277`），所以是第一次浏览器调用才报错。补起 gull 后**不需要重启 bay**，下一个请求自己就通了。
+
+**验证**
+
+```bash
+# gull 自身健康（healthy / degraded / unhealthy）
+docker exec bay-gull python -c "import urllib.request;print(urllib.request.urlopen('http://localhost:8115/health').read().decode())"
+
+# Bay 是否识别到共用浏览器，应输出 shared_gull.enabled endpoint=http://gull-service:8115
+docker logs bay 2>&1 | grep shared_gull
+```
+
+浏览器的 profile 目录在 `/workspace/.browser/profile/`，跟着 cargo 走，所以同一工作区里的登录态能跨 session 保留；但沙箱重建后 cargo 换了新的，登录态同样会丢（同一个「已知边界」第 2 条）。
+
+### 5. 可选：起 NapCat（要用 QQ 才需要）
 
 ```bash
 cd docker-composes/napcat
@@ -187,6 +232,8 @@ docker pull ghcr.io/astrbotdevs/shipyard-neo-gull:latest
    ```
 
    把输出（宿主机上那个 `bay-cargos` 的绝对路径）写进 `config.yaml` 的 `cargo.host_root_path`，然后 `docker compose restart bay`。
+
+   **开了浏览器能力时这条更不能忽略。** 探测失败时 cargo 会退化成 Docker named volume，`./bay-cargos` 变成空目录，而 gull 是按 `/cargos/bay-cargo-<cargo_id>` 去读写工作区的（`pkgs/gull/app/main.py:43-60`），于是截图、文件上传、浏览器 profile（cookie / 登录态）全部落不到工作区——沙箱本身照常能跑，只是浏览器数据每次都是空的。Bay 的驱动注释也点明了 bind 模式正是为这种共用浏览器部署准备的（`pkgs/bay/app/drivers/docker/docker.py:541-545`）。
 6. **Bay 持有 docker.sock（读写）。** 这是它创建沙箱容器的必要权限，等价于宿主机 root。这张网里别放不可信的容器。
 7. **凭证自动发现依赖 AstrBot 以 root 运行。** `credentials.json` 由 Bay 写成 `0600`、属主 root；当前 `soulter/astrbot` 镜像没有 `USER` 指令（即 root），所以能读。哪天上游改成非 root 用户，这条自动发现会失效，届时改为在后台手工填 Access Token。
 

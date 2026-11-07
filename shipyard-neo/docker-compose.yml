@@ -28,8 +28,11 @@ services:
       GULL_CDP_PORT: "9222"
       AGENT_BROWSER_IDLE_TIMEOUT_MS: "600000" # 10 分钟回收空转的浏览器会话
     volumes:
-      # 只读挂载 Cargo，Gull 需要直接读 /workspace 里的文件
-      - ./bay-cargos:/cargos:ro
+      # 必须是【可写】挂载：shared 模式下 gull 把每个沙箱的浏览器数据写到
+      # /cargos/bay-cargo-<cargo_id>/.browser/profile（pkgs/gull/app/main.py:43-60，
+      # 目录名与 Bay 的 CargoManager 一致，见 pkgs/bay/app/managers/cargo/cargo.py:53）。
+      # 截图、上传、pdf 也都落在这里；挂成 :ro 会让浏览器启动即失败。
+      - ./bay-cargos:/cargos
     networks:
       - ans-network
 
