@@ -150,43 +150,12 @@ docker pull ghcr.io/astrbotdevs/shipyard-neo-gull:latest
 
 已在运行的沙箱用的是旧镜像，要换新镜像得让沙箱重建（TTL 到期或手动删）。
 
-## pip 镜像源
-
-`config.yaml` 里**没有**专门的 pip 源字段，Bay 的 profile 只提供 `env` 一个注入点。但 `env` 不能直接写 URL，原因是一处拼接/拆分的实现细节：
-
-- Bay 用 `:` 把 `profile.env` 拼成 `BAY_PROFILE_ENV`（`pkgs/bay/app/drivers/docker/docker.py:303`）；
-- Ship 的 `entrypoint.sh:14` 再按 `:` 拆开写进 `/workspace/.bay_env.sh`，于是 `PIP_INDEX_URL=https://pypi.tuna...` 被切成 `export PIP_INDEX_URL=https`；
-- 这个 `.bay_env.sh` 在每条 shell / python 执行前都会被 source（`pkgs/ship/app/components/user_manager.py:147-151`、`ipython.py:61`），它会**盖掉**容器里正确的值，pip 反而不能用。
-
-所以改用「指向配置文件的路径变量」，三个 profile 里都已经写好：
-
-```yaml
-PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
-```
-
-值是路径、不含冒号，能安全穿过上面那层拼接。剩下的只需在沙箱里建一次文件（用 AstrBot 的 shell 工具执行）：
-
-```bash
-mkdir -p /workspace/.pip && printf '[global]\nindex-url = https://pypi.tuna.tsinghua.edu.cn/simple\n' > /workspace/.pip/pip.conf
-```
-
-验证：
-
-```bash
-pip config list     # 期望看到 global.index-url='https://pypi.tuna.tsinghua.edu.cn/simple'
-```
-
-三点说明：
-
-- 文件在 `/workspace` 里，寿命等于你的工作区：session 空闲回收、容器重启都还在，只有沙箱重建（TTL 到期 / AstrBot 重启 / 探活失败）才需要重做；
-- `PIP_CONFIG_FILE` 指向不存在的文件时 pip 会静默跳过并回退默认源（`pip/_internal/configuration.py:295`），所以没建之前也不会把 pip 弄坏；
-- 若目标机出口 IP 访问 TUNA 返回 403（TUNA 有按源 IP 拦截的先例），把 `index-url` 换成 `https://mirrors.aliyun.com/pypi/simple/`。apt 源不在这层可配——`sources.list` 是构建时烘焙进镜像的，profile 没有挂载能力，运行时改了也不持久。
-
 ## 已知边界（不是配置能解决的）
 
 1. **TTL 到期会连工作区一起删。** AstrBot 侧没有续期逻辑，`shipyard_neo_ttl` 到点后 Bay 的 GC 会销毁 sandbox 并级联删除托管 cargo，`/workspace` 变空。所以后台里把 TTL 设成 `0`（Bay 语义为「不因 TTL 过期」），靠 profile 的 `idle_timeout: 1800` 回收算力——空闲回收只销毁 session，不动 cargo。
 2. **重建沙箱等于换新工作区。** AstrBot 的 `create_sandbox` 只传 profile 和 ttl，不带 `cargo_id`，Bay 就会建托管 cargo，删沙箱时级联删掉。重建发生在探活失败、AstrBot 重启、TTL 过期这几种情况。想跨重启保留数据，需要 AstrBot 支持外部 cargo，属于上游改动。
 3. **`bay-data` / `bay-cargos` 必须留在宿主机磁盘。** 这两个目录被删 = 元数据 + 凭证 + 全部工作区一起没。别把它们放 tmpfs 或容器可写层。
+4. **profile 的 `env` 里不要写带冒号的值。** Bay 用 `:` 把 `profile.env` 拼成 `BAY_PROFILE_ENV`（`pkgs/bay/app/drivers/docker/docker.py:303`），Ship 的 `entrypoint.sh:14` 再按 `:` 拆开写进 `/workspace/.bay_env.sh`，而这个文件在每条 shell / python 前都会被 source。所以 `SOME_URL=https://...` 会被截断成 `SOME_URL=https`，并反过来覆盖容器里正确的值。当前配置只放了 `TZ`，不受影响；要加 HTTP 代理请用 `config.yaml` 顶层的 `proxy` 段（Bay 有自己的注入通道），别塞进 `profile.env`。沙箱内的 pip 用镜像默认的官方源，不做替换。
 4. **cargo 目录要靠宿主机路径 bind 进沙箱。** Bay 自己只看到容器内路径 `/var/lib/bay/cargos`，但它要交给 Docker 的是**宿主机**上的绝对路径。标准 Linux 宿主机上 Bay 会读 `/proc/self/mountinfo` 自动探测，所以 `host_root_path: null` 在任何机器上都成立。只有 rootless Docker、DinD（里面再套一层）、或路径经过额外映射时探测才会失准，症状是**沙箱里 `/workspace` 为空且不报错**。这种情况下填写的值因部署位置而异，先查再填：
 
    ```bash

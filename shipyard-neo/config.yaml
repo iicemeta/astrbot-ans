@@ -69,7 +69,8 @@ browser_service:
   enabled: true
   endpoint: "http://gull-service:8115"
 
-# 容器内代理注入，默认关闭。国内拉 pip 包慢时可以在 profile 里配代理。
+# 容器内代理注入，默认关闭。需要走代理时在这里填（Bay 自己的注入通道），
+# 不要写进 profile.env —— 那里的值带冒号会被截断，见下面 profiles 的说明。
 proxy:
   enabled: false
   # http_proxy: "http://10.0.0.2:7890"
@@ -96,8 +97,8 @@ profiles:
   #   （pkgs/bay/app/drivers/docker/docker.py:303），Ship 的 entrypoint 再按 ':'
   #   拆开写进 /workspace/.bay_env.sh（pkgs/ship/entrypoint.sh:14）。
   #   带冒号的值（典型是 URL）会被截断，且 .bay_env.sh 在每条 shell/python
-  #   执行前都会被 source，反而会盖掉容器里正确的值。代理/镜像源一类请走镜像自带的
-  #   默认值，或用不含冒号的变量间接指向。
+  #   执行前都会被 source，反而会盖掉容器里正确的值。pip 源这里不配，用官方默认；
+  #   需要 HTTP 代理时用上面的 proxy 段，不要塞进 profile.env。
   # ── 标准 Python 沙箱（AstrBot 默认就用这个）────────────────
   - id: python-default
     description: "Standard Python sandbox with filesystem and shell access"
@@ -116,8 +117,6 @@ profiles:
     warm_pool_size: 0
     env:
       TZ: "Asia/Shanghai"
-      # pip 源：指向 cargo 里的配置文件（内容与创建方式见 README「pip 镜像源」）
-      PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
 
   # ── 数据科学沙箱（算力更足）────────────────────────────
   - id: python-data
@@ -136,7 +135,6 @@ profiles:
     warm_pool_size: 0
     env:
       TZ: "Asia/Shanghai"
-      PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
 
   # ── Python + 浏览器（走 gull-service 共用 Chromium）────────
   - id: browser-python
@@ -157,7 +155,6 @@ profiles:
           - browser
         env:
           TZ: "Asia/Shanghai"
-          PIP_CONFIG_FILE: "/workspace/.pip/pip.conf"
     idle_timeout: 1800
     warm_pool_size: 0
 
