@@ -220,6 +220,61 @@ docker logs bay 2>&1 | grep shared_gull
 
 浏览器的 profile 目录在 `/workspace/.browser/profile/`，跟着 cargo 走，所以同一工作区里的登录态能跨 session 保留；但沙箱重建后 cargo 换了新的，登录态同样会丢（同一个「已知边界」第 2 条）。
 
+### 4.1 可选：让沙箱自带 Chromium、ffmpeg 与 LibreOffice（自建 ship 镜像）
+
+上一节的 gull 解决的是「Bay 的 browser 能力」。如果你只是想让模型在沙箱里用 `exec_shell` 自己跑无头浏览器（截图、点击自动化、HyperFrames 渲染），**不需要 gull**，需要的是 ship 镜像里有图形库和编码器——官方镜像没有，Chrome 会以 `exit 127 / libnspr4.so: cannot open shared object file` 直接退出，`ffmpeg` 也不存在。
+
+`ship-image/Dockerfile` 就是这一层：`FROM ...:origin`，装上 Chromium 全套系统依赖、系统 chromium 本体和 ffmpeg，产出仍叫 `:latest`，所以 bay、`config.yaml`、AstrBot 侧一个字段都不用改。
+
+同一层还装了 **LibreOffice + poppler-utils**，用来解决「为什么 agent 只会盲写 docx」：`python-docx` 能生成文件，但看不到版式，写出来的分页、表格宽度、字体回退全靠猜。装完之后 `docx → pdf → png` 这条链路在沙箱里是通的，模型可以自己渲染出来看一眼再改。
+
+中文字体不用额外装：官方基座已经带 Noto Sans CJK 和 Noto Serif CJK（SC/TC/JP/KR 全套，Regular + Bold），黑体和宋体两种字形都有，所以 `python-docx` 里写 `SimSun` / `SimHei` 能正常回退，不会变方框。Dockerfile 里留了一个防御分支：万一换到不含 CJK 字体的基座，会自动补一个文泉驿。
+
+```bash
+lo-convert report.docx /workspace/out          # docx/pptx/xlsx → pdf（并发安全）
+pdftoppm -r 144 -png /workspace/out/report.pdf /workspace/out/page   # pdf → page-1.png ...
+pdftotext /workspace/out/report.pdf -          # 校验文字有没有丢
+```
+
+```bash
+cd docker-composes/shipyard-neo
+./build-ship-image.sh                                # 依赖库 + chromium + ffmpeg + office
+APT_MIRROR=mirrors.aliyun.com ./build-ship-image.sh   # 国内换 apt 源加速
+```
+
+脚本只做两件事：
+
+| 步骤 | 命令 | 为什么 |
+|---|---|---|
+| 备份基线 | `docker tag ...:latest ...:origin` | 只在 `origin` 不存在时执行，避免第二次构建把定制版当成基线 |
+| 构建 | `docker build -f ship-image/Dockerfile -t ...:latest ship-image` | 上下文里只有一个 Dockerfile，不会把 `bay-cargos` 传给守护进程 |
+
+**验证**
+
+```bash
+docker run --rm --entrypoint /bin/sh ghcr.io/astrbotdevs/shipyard-neo-ship:latest -c \
+  'ffmpeg -version | head -1; /usr/bin/chromium --version; ldd /usr/lib/chromium/chromium | grep -c "not found"'
+```
+
+最后一行应为 `0`。之后在沙箱里 `exec_shell` 跑 `chromium --version`、`ffmpeg -version` 都应直接可用。
+
+```bash
+docker run --rm --entrypoint /bin/sh ghcr.io/astrbotdevs/shipyard-neo-ship:latest -c \
+  'soffice --version; echo "CJK fonts: $(fc-list :lang=zh | wc -l)"; command -v lo-convert pdftoppm'
+```
+
+`fc-list :lang=zh` 应输出 30 条左右（4 个 `.ttc` 里拆出的 Noto Sans/Serif CJK 各语言变体）。中文能不能正确落到 PDF 里，构建期自检已经验过：build 成功即代表「中文文本渲染成 PDF 后确实嵌入了 Noto CJK 字体」，找不到字体那一层会直接 fail。
+
+**七个注意点**
+
+- 这一层**不参与 Bay 的 browser 路由**：`capability.py:161-167` 只认 `gull` 类型的端点，`ShipAdapter` 也没有 `exec_browser`。要用 Bay 的浏览器工具仍需要 gull，两者可以并存。
+- `image_pull_policy: if_not_present` 表示本地有镜像就不拉。但**不要对 `:latest` 执行 `docker pull`**，那会把定制层覆盖回官方版；真要升级，先 `docker pull ...:origin`，再重跑构建脚本。
+- puppeteer / HyperFrames 自带的 chrome 不读 `/etc/chromium.d`，启动参数里自己带 `--no-sandbox --disable-dev-shm-usage`（容器内 `/dev/shm` 只有 64MB）。
+- **转换 office 文档一律走 `lo-convert`，不要直接调 `soffice`**。两个 `soffice` 进程共用同一个 user profile 时，第二个会直接退出、不产出任何文件，而且退出码还是 0 — 并发批量转换时表现为「随机丢文件」。`lo-convert` 每次调用开一个临时 profile，实测并发两路时直接调 `soffice` 的第二个目录是空的（`o1:1 o2:0`），换 `lo-convert` 才正常。
+- 启动时那句 `Warning: failed to launch javaldx - java may not function correctly` 可以忽略，PDF 导出不依赖 Java。装 `default-jre-headless` 能让它消失，但那要多 100MB，不值。
+- 体积约 +1GB（chromium ~400MB + ffmpeg + LibreOffice 271MB；字体基座自带，不额外占）。
+- 带宽差时可以只补新层：`docker tag ...:latest ...:browser` 存一份当前镜像当基座，再 `BASE_IMAGE=...:browser ./build-ship-image.sh`。否则每次重建都要把 chromium 那 400MB 重新下一遍。所有 `apt install` 都带 `--no-upgrade`，不会顺手升级基座里已有的包。
+
 ### 5. 可选：起 NapCat（要用 QQ 才需要）
 
 ```bash

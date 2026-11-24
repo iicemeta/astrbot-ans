@@ -1,0 +1,5 @@
+# 这些文件会被 COPY 进容器或直接被 sh 执行，必须是 LF。
+# Windows 下 core.autocrlf=true 会把工作副本转成 CRLF，导致容器里报
+# "/bin/sh^M: bad interpreter"。
+*.sh text eol=lf
+Dockerfile text eol=lf
