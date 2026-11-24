@@ -275,6 +275,33 @@ docker run --rm --entrypoint /bin/sh ghcr.io/astrbotdevs/shipyard-neo-ship:lates
 - 体积约 +1GB（chromium ~400MB + ffmpeg + LibreOffice 271MB；字体基座自带，不额外占）。
 - 带宽差时可以只补新层：`docker tag ...:latest ...:browser` 存一份当前镜像当基座，再 `BASE_IMAGE=...:browser ./build-ship-image.sh`。否则每次重建都要把 chromium 那 400MB 重新下一遍。所有 `apt install` 都带 `--no-upgrade`，不会顺手升级基座里已有的包。
 
+### 4.2 在 GitHub Actions 里构建（带宽差时用这个）
+
+上一节在本地构建，问题是这台机器的出口只有 ~200KB/s，全量要 40 分钟、增量也要 11 分钟。runner 在海外，拉 `deb.debian.org` 是满速的，所以把构建搬到 CI 更实际。
+
+工作流在 `.github/workflows/build-ship-image.yml`，产物：
+
+```
+ghcr.io/iicemeta/astrbot-ans-clf-ship:latest      # clf = chromium + libreoffice + ffmpeg
+ghcr.io/iicemeta/astrbot-ans-clf-ship:sha-abc1234 # 按提交追溯用
+```
+
+触发方式：改 `shipyard-neo/ship-image/**` 推到 `master`，或在 Actions 页面手动 `Run workflow`（可覆盖基础镜像）。
+
+**三个容易卡住的点**
+
+- CI 里基础镜像必须是 `ghcr.io/astrbotdevs/shipyard-neo-ship:latest`，**不能是 `:origin`**。`origin` 只是本地 `docker tag` 出来的名字，远端不存在（实测匿名请求返回 404）。workflow 用 `--build-arg BASE_IMAGE=` 覆盖了 Dockerfile 的默认值。
+- 官方这个包匿名可拉（实测 200），所以 CI 不需要为它配 secret；推送自己那份才需要 `GITHUB_TOKEN`，权限是 `packages: write`。
+- **第一次推送后包是 private**，要在 `github.com/users/iicemeta/packages` → 该包 → Package settings 里改成 public，否则别的机器 `docker pull` 会 401。仓库是 public 不代表 package 自动 public。
+
+**换到远端镜像**
+
+```bash
+docker pull ghcr.io/iicemeta/astrbot-ans-clf-ship:latest
+```
+
+然后把 `shipyard-neo/config.yaml` 里三处 `image:`（第 106、125、146 行左右）指向它。`image_pull_policy: if_not_present` 意味着本地有了就不会再拉，升级得手动 pull 一次。
+
 ### 5. 可选：起 NapCat（要用 QQ 才需要）
 
 ```bash

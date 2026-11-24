@@ -1,0 +1,89 @@
+name: Build CLF ship image
+
+# 构建自带 Chromium + LibreOffice + ffmpeg 的沙箱镜像，推到 GHCR。
+#   clf = chromium + libreoffice + ffmpeg
+# 产物：ghcr.io/<owner>/astrbot-ans-clf-ship:latest
+#
+# 为什么在 CI 里构建：本地出口带宽只有 ~200KB/s，全量构建要 40 分钟；
+# runner 在海外，拉 deb.debian.org 是满速的。
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "shipyard-neo/ship-image/**"
+      - ".github/workflows/build-ship-image.yml"
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "Base ship image, defaults to the official upstream one"
+        required: false
+        default: ""
+
+env:
+  IMAGE_NAME: astrbot-ans-clf-ship
+  DEFAULT_BASE: ghcr.io/astrbotdevs/shipyard-neo-ship:latest
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: build-ship-image
+      cancel-in-progress: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GHCR 的镜像路径必须全小写，而 github.repository 保留原始大小写。
+      - name: Resolve image reference
+        id: image
+        run: echo "ref=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      # 成品约 4.1GB，加上层缓存会把默认 runner 的磁盘吃紧。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      # 唯一的外部依赖。挂在这里失败，比 build 到一半报错好定位。
+      - name: Verify base image is reachable
+        env:
+          BASE_IMAGE: ${{ inputs.base_image || env.DEFAULT_BASE }}
+        run: docker manifest inspect "$BASE_IMAGE" > /dev/null
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.ref }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-,format=short
+
+      # 只出 amd64：arm64 要靠 QEMU 模拟 apt 装 LibreOffice，慢到不可用。
+      # 真需要多架构时，再换 arm64 runner 各建一份再合并 manifest。
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: shipyard-neo/ship-image
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            BASE_IMAGE=${{ inputs.base_image || env.DEFAULT_BASE }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
