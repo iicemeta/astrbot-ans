@@ -18,17 +18,24 @@ name: astrbot
 
 services:
   astrbot:
+    # 跟 latest：每次 pull 都可能换新版，插件行为和提示词缓存会跟着变。
+    # 跨小版本升级（4.29 → 4.30）会迁移对话/会话/工具设置的存储结构，
+    # 升级前先 `cp -a data data.bak`，否则回退旧版会看到「对话内容消失」
+    # （数据没丢，换回旧版本镜像就能重新读出来）。
     image: soulter/astrbot:latest
     container_name: astrbot
     restart: unless-stopped
+    # 4.30.4 起官方镜像自带 /usr/bin/tini 作为 ENTRYPOINT 回收僵尸进程，
+    # 所以这里【不要】再写 init: true，两层 init 没有意义。
     security_opt:
       - no-new-privileges:true
     ports:
       # 端口冲突时用 ASTRBOT_PORT 换宿主机端口。
       # 只想让宿主机本地的反代访问的话，把这一行改成 "127.0.0.1:6185:6185"。
       - "${ASTRBOT_PORT:-6185}:6185" # WebUI
-      # 6199 是 OneBot v11 的 WebSocket 端口。NapCat 之后会进同一张 ans-network，
-      # 走 astrbot:6199 即可，不需要暴露到宿主机；确实要外部客户端连再放开。
+      # 6199 是 OneBot v11 的 WebSocket 端口。用 OneBot 客户端（NapCat 已下架，
+      # 自建或其它实现）时，让它进同一张 ans-network 连 astrbot:6199 即可，
+      # 不需要暴露到宿主机；确实要外部客户端连再放开。
       # - "6199:6199"
     environment:
       TZ: ${TZ:-Asia/Shanghai}

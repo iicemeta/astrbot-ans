@@ -18,6 +18,8 @@ services:
   # ── Gull：所有 browser 类沙箱共用的 Chromium ──────────────
   # 只有用到 browser-python 这个 profile 时才需要启动，因此挂在 profile 下。
   gull-service:
+    # bay 与 gull 是同一套代码发出来的，同跟 latest 才能保证版本一致；
+    # 只给其中一个写死版本号，会出现「bay 认不出 gull」。
     image: ghcr.io/astrbotdevs/shipyard-neo-gull:latest
     container_name: bay-gull
     restart: unless-stopped
@@ -79,7 +81,7 @@ services:
       - ans-network
 
 networks:
-  # 与 astrbot / napcat 各 compose 共用的外部网络，谁先启动谁后启动都无所谓
+  # 与 astrbot 那份 compose 共用的外部网络，谁先启动谁后启动都无所谓
   ans-network:
     external: true
     name: ans-network
