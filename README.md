@@ -9,7 +9,7 @@
 
 > 本目录已不含 QQ 协议端。NapCat 上游 2026-11-12 提交 `docs: ending` 停止维护，
 > `mlikiowa/napcat-docker` 也已从 Docker Hub 下架（匿名拉取返回 401），所以整套编排里
-> 把 `napcat/` 拿掉了。现在只部署 AstrBot + Shipyard Neo，接入 QQ 见文末「QQ 接入」。
+> 把 `napcat/` 编排拿掉了。现在只部署 AstrBot + Shipyard Neo，接入 QQ 见文末「QQ 接入」。
 
 ```
 docker-composes/
@@ -377,13 +377,14 @@ docker pull ghcr.io/astrbotdevs/shipyard-neo-ship:latest
 - `NapNeko/NapCatQQ` 在 2026-11-12 提交了 `docs: ending`，仓库内容清空，只剩一句「到这里告一段落」；
 - Docker Hub 上的 `mlikiowa/napcat-docker` 已下架，匿名拉取 `latest` 返回 **401**（实测同期 `soulter/astrbot` 返回 200，所以不是网络问题）。
 
-还留着的东西：
+目录已清理：`universe/napcat/` 整个删掉了（本来就是空目录，没有登录态）。只剩一处遗留：
 
 | 位置 | 处理 |
 |---|---|
 | 本机已有的 `mlikiowa/napcat-docker:latest` 镜像 | 能继续跑，但别删——删了就再也拉不回来 |
-| `universe/napcat/data/`（QQ 登录态、OneBot 配置） | 不再被任何 compose 引用，确认不用可整个删掉 |
-| `napcat/.env` | 同上，已无用途 |
+| `napcat/.env`（旧 `WEBUI_TOKEN` + `QQ_ACCOUNT`） | 已无任何 compose 引用，可整个删掉 |
+
+`napcat/` 目录除了 `.env` 之外没有别的东西，删掉这个文件后目录就空了。
 
 **要继续接 QQ，两条路：**
 
