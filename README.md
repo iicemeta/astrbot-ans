@@ -377,14 +377,11 @@ docker pull ghcr.io/astrbotdevs/shipyard-neo-ship:latest
 - `NapNeko/NapCatQQ` 在 2026-11-12 提交了 `docs: ending`，仓库内容清空，只剩一句「到这里告一段落」；
 - Docker Hub 上的 `mlikiowa/napcat-docker` 已下架，匿名拉取 `latest` 返回 **401**（实测同期 `soulter/astrbot` 返回 200，所以不是网络问题）。
 
-目录已清理：`universe/napcat/` 整个删掉了（本来就是空目录，没有登录态）。只剩一处遗留：
+仓库里的残留已经清空：`napcat/` 目录（含 `.env`）和 `universe/napcat/` 都删掉了，`git grep -i napcat` 只剩本节的说明文字。唯一还在的是**本机镜像**：
 
 | 位置 | 处理 |
 |---|---|
-| 本机已有的 `mlikiowa/napcat-docker:latest` 镜像 | 能继续跑，但别删——删了就再也拉不回来 |
-| `napcat/.env`（旧 `WEBUI_TOKEN` + `QQ_ACCOUNT`） | 已无任何 compose 引用，可整个删掉 |
-
-`napcat/` 目录除了 `.env` 之外没有别的东西，删掉这个文件后目录就空了。
+| 本机已有的 `mlikiowa/napcat-docker:latest` 镜像 | 想留着跑旧栈就别 `rmi`——删了就再也拉不回来；不打算再用则 `docker rmi` 释放空间 |
 
 **要继续接 QQ，两条路：**
 
